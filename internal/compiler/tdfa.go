@@ -18,8 +18,9 @@ type TDFAGenerator struct {
 	numCaptures      int
 	states           []*TDFAState
 	stateMap         map[string]int // Maps NFA state set to DFA state index
-	transitions      []map[byte]int // transitions[state][char] = next state
-	tagActions       []map[byte][]TagAction
+	alphabet         tdfaAlphabet
+	transitions      []map[int]int // transitions[state][char] = next state
+	tagActions       []map[int][]TagAction
 	startStateBegin  int
 	startStateAny    int
 	acceptStates     map[int]bool
@@ -49,7 +50,7 @@ type TDFAState struct {
 // TagAction represents an action to set a capture tag.
 type TagAction struct {
 	Tag    int // Which tag (0 = group 0 start, 1 = group 0 end, 2 = group 1 start, etc.)
-	Offset int // Offset from current position (0 = current, -1 = previous)
+	Offset int // Runes back from the current position (0 = current, 1 = previous)
 }
 
 // NewTDFAGenerator creates a new Tagged DFA generator.
@@ -68,6 +69,7 @@ func NewTDFAGenerator(c *Compiler) *TDFAGenerator {
 	gen := &TDFAGenerator{
 		compiler:        c,
 		prog:            prog,
+		alphabet:        newTDFAAlphabet(prog),
 		numCaptures:     prog.NumCap,
 		stateMap:        make(map[string]int),
 		acceptStates:    make(map[int]bool),
@@ -148,8 +150,8 @@ func (g *TDFAGenerator) initializeStartStates() {
 
 	g.states = []*TDFAState{startStateBegin}
 	g.stateMap[g.nfaSetKey(startNFASetBegin)] = 0
-	g.transitions = []map[byte]int{{}}
-	g.tagActions = []map[byte][]TagAction{{}}
+	g.transitions = []map[int]int{{}}
+	g.tagActions = []map[int][]TagAction{{}}
 	g.startStateBegin = 0
 
 	// Check if start state begin is accepting
@@ -181,8 +183,8 @@ func (g *TDFAGenerator) initializeStartStates() {
 		}
 		g.states = append(g.states, startStateAny)
 		g.stateMap[keyAny] = idx
-		g.transitions = append(g.transitions, make(map[byte]int))
-		g.tagActions = append(g.tagActions, make(map[byte][]TagAction))
+		g.transitions = append(g.transitions, make(map[int]int))
+		g.tagActions = append(g.tagActions, make(map[int][]TagAction))
 		g.startStateAny = idx
 
 		// Check acceptance
@@ -212,12 +214,9 @@ func (g *TDFAGenerator) processWorklist(initialWorklist []int) error {
 
 		state := g.states[stateIdx]
 
-		// Find all possible input characters from this state
-		chars := g.getPossibleChars(state.NFASet)
-
-		for _, c := range chars {
+		for c, r := range g.alphabet.symbols {
 			// Compute next NFA state set and tag actions
-			nextNFASet, actions := g.computeTransition(state.NFASet, c)
+			nextNFASet, actions := g.computeTransition(state.NFASet, r)
 
 			if len(nextNFASet) == 0 {
 				continue
@@ -248,8 +247,8 @@ func (g *TDFAGenerator) processWorklist(initialWorklist []int) error {
 
 				g.states = append(g.states, nextState)
 				g.stateMap[key] = nextStateIdx
-				g.transitions = append(g.transitions, make(map[byte]int))
-				g.tagActions = append(g.tagActions, make(map[byte][]TagAction))
+				g.transitions = append(g.transitions, make(map[int]int))
+				g.tagActions = append(g.tagActions, make(map[int][]TagAction))
 				worklist = append(worklist, nextStateIdx)
 			}
 
@@ -314,18 +313,8 @@ func (g *TDFAGenerator) isAcceptingNFASet(nfaSet []NFAStateWithActions) bool {
 	return IsAcceptingNFASet(g.prog, ids)
 }
 
-// getPossibleChars returns all possible input characters from the given NFA states.
-// Delegates to shared utility for the core logic.
-func (g *TDFAGenerator) getPossibleChars(nfaSet []NFAStateWithActions) []byte {
-	ids := make([]int, len(nfaSet))
-	for i, s := range nfaSet {
-		ids[i] = s.ID
-	}
-	return GetPossibleChars(g.prog, ids)
-}
-
 // computeTransition computes the next NFA state set after consuming character c.
-func (g *TDFAGenerator) computeTransition(nfaSet []NFAStateWithActions, c byte) ([]NFAStateWithActions, []TagAction) {
+func (g *TDFAGenerator) computeTransition(nfaSet []NFAStateWithActions, c rune) ([]NFAStateWithActions, []TagAction) {
 	nextStates := make([]NFAStateWithActions, 0)
 
 	for _, state := range nfaSet {
@@ -333,21 +322,8 @@ func (g *TDFAGenerator) computeTransition(nfaSet []NFAStateWithActions, c byte) 
 		matches := false
 
 		switch inst.Op {
-		case syntax.InstRune1:
-			if len(inst.Rune) > 0 {
-				r := inst.Rune[0]
-				if r < MaxASCIIRune && byte(r) == c {
-					matches = true
-				}
-			}
-		case syntax.InstRune:
-			for i := 0; i < len(inst.Rune); i += 2 {
-				lo, hi := inst.Rune[i], inst.Rune[i+1]
-				if rune(c) >= lo && rune(c) <= hi {
-					matches = true
-					break
-				}
-			}
+		case syntax.InstRune1, syntax.InstRune:
+			matches = inst.MatchRune(c)
 		case syntax.InstRuneAny:
 			matches = true
 		case syntax.InstRuneAnyNotNL:
@@ -533,6 +509,8 @@ func (g *TDFAGenerator) getVarName(base string) string {
 
 // GenerateTables generates the static tables as package-level variables.
 func (g *TDFAGenerator) GenerateTables() {
+	g.generateRuneTables()
+
 	// Generate transition table
 	g.compiler.file.Add(g.generateTransitionTable())
 
@@ -571,31 +549,29 @@ func (g *TDFAGenerator) GenerateFindFunction(isBytes bool) ([]jen.Code, error) {
 // generateTransitionTable generates the DFA transition table as a 2D array.
 func (g *TDFAGenerator) generateTransitionTable() jen.Code {
 	numStates := len(g.states)
+	width := len(g.alphabet.symbols)
 
-	// Build transition table as [numStates][MaxASCIIRune]int where -1 means no transition
+	// Each row has one entry per alphabet column. -1 means no transition.
 	rowValues := make([]jen.Code, numStates)
 
 	for stateIdx := 0; stateIdx < numStates; stateIdx++ {
-		// Build row for this state - MaxASCIIRune entries for ASCII
-		entries := make([]jen.Code, MaxASCIIRune)
-		for i := 0; i < MaxASCIIRune; i++ {
+		entries := make([]jen.Code, width)
+		for i := 0; i < width; i++ {
 			entries[i] = jen.Lit(-1)
 		}
 
 		// Fill in actual transitions
 		if stateIdx < len(g.transitions) {
 			for c, nextState := range g.transitions[stateIdx] {
-				if int(c) < MaxASCIIRune {
-					entries[int(c)] = jen.Lit(nextState)
-				}
+				entries[c] = jen.Lit(nextState)
 			}
 		}
 
-		rowValues[stateIdx] = jen.Index(jen.Lit(MaxASCIIRune)).Int().Values(entries...)
+		rowValues[stateIdx] = jen.Index(jen.Lit(width)).Int().Values(entries...)
 	}
 
 	return jen.Comment("TDFA transition table [state][char] -> next state (-1 = no transition)").Line().
-		Var().Id(g.getVarName("transitions")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(MaxASCIIRune)).Int().Values(rowValues...)
+		Var().Id(g.getVarName("transitions")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(width)).Int().Values(rowValues...)
 }
 
 // generateLocalTagState generates the local tag variables.
@@ -612,6 +588,7 @@ func (g *TDFAGenerator) generateLocalTagState() []jen.Code {
 // generateTagActionTables generates the tag action tables as package-level variables.
 func (g *TDFAGenerator) generateTagActionTables() []jen.Code {
 	numStates := len(g.states)
+	width := len(g.alphabet.symbols)
 	maxActions := g.getMaxActionsPerTransition()
 
 	// If no tag actions, skip the tables
@@ -622,23 +599,21 @@ func (g *TDFAGenerator) generateTagActionTables() []jen.Code {
 	// Generate action count table: tagActionCount[state][char] = number of actions
 	countRows := make([]jen.Code, numStates)
 	for stateIdx := 0; stateIdx < numStates; stateIdx++ {
-		entries := make([]jen.Code, MaxASCIIRune)
-		for i := 0; i < MaxASCIIRune; i++ {
+		entries := make([]jen.Code, width)
+		for i := 0; i < width; i++ {
 			entries[i] = jen.Lit(0)
 		}
 		if stateIdx < len(g.tagActions) {
 			for c, actions := range g.tagActions[stateIdx] {
-				if int(c) < MaxASCIIRune {
-					entries[int(c)] = jen.Lit(len(actions))
-				}
+				entries[c] = jen.Lit(len(actions))
 			}
 		}
-		countRows[stateIdx] = jen.Index(jen.Lit(MaxASCIIRune)).Int().Values(entries...)
+		countRows[stateIdx] = jen.Index(jen.Lit(width)).Int().Values(entries...)
 	}
 
 	code := []jen.Code{
 		jen.Comment("Tag action counts [state][char] -> number of actions").Line().
-			Var().Id(g.getVarName("tagActionCount")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(MaxASCIIRune)).Int().Values(countRows...),
+			Var().Id(g.getVarName("tagActionCount")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(width)).Int().Values(countRows...),
 	}
 
 	// Generate tag action table: tagActionTags[state][char][actionIdx] = tag index
@@ -647,10 +622,10 @@ func (g *TDFAGenerator) generateTagActionTables() []jen.Code {
 	offsetRows := make([]jen.Code, numStates)
 
 	for stateIdx := 0; stateIdx < numStates; stateIdx++ {
-		charTagEntries := make([]jen.Code, MaxASCIIRune)
-		charOffsetEntries := make([]jen.Code, MaxASCIIRune)
+		charTagEntries := make([]jen.Code, width)
+		charOffsetEntries := make([]jen.Code, width)
 
-		for i := 0; i < MaxASCIIRune; i++ {
+		for i := 0; i < width; i++ {
 			// Initialize with zeros
 			tagActionEntries := make([]jen.Code, maxActions)
 			offsetActionEntries := make([]jen.Code, maxActions)
@@ -661,7 +636,7 @@ func (g *TDFAGenerator) generateTagActionTables() []jen.Code {
 
 			// Fill in actual actions
 			if stateIdx < len(g.tagActions) {
-				if actions, ok := g.tagActions[stateIdx][byte(i)]; ok {
+				if actions, ok := g.tagActions[stateIdx][i]; ok {
 					for j, action := range actions {
 						if j < maxActions {
 							tagActionEntries[j] = jen.Lit(action.Tag)
@@ -675,15 +650,15 @@ func (g *TDFAGenerator) generateTagActionTables() []jen.Code {
 			charOffsetEntries[i] = jen.Index(jen.Lit(maxActions)).Int().Values(offsetActionEntries...)
 		}
 
-		tagRows[stateIdx] = jen.Index(jen.Lit(MaxASCIIRune)).Index(jen.Lit(maxActions)).Int().Values(charTagEntries...)
-		offsetRows[stateIdx] = jen.Index(jen.Lit(MaxASCIIRune)).Index(jen.Lit(maxActions)).Int().Values(charOffsetEntries...)
+		tagRows[stateIdx] = jen.Index(jen.Lit(width)).Index(jen.Lit(maxActions)).Int().Values(charTagEntries...)
+		offsetRows[stateIdx] = jen.Index(jen.Lit(width)).Index(jen.Lit(maxActions)).Int().Values(charOffsetEntries...)
 	}
 
 	code = append(code,
 		jen.Comment("Tag action tags [state][char][actionIdx] -> tag index").Line().
-			Var().Id(g.getVarName("tagActionTags")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(MaxASCIIRune)).Index(jen.Lit(maxActions)).Int().Values(tagRows...),
+			Var().Id(g.getVarName("tagActionTags")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(width)).Index(jen.Lit(maxActions)).Int().Values(tagRows...),
 		jen.Comment("Tag action offsets [state][char][actionIdx] -> offset").Line().
-			Var().Id(g.getVarName("tagActionOffsets")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(MaxASCIIRune)).Index(jen.Lit(maxActions)).Int().Values(offsetRows...),
+			Var().Id(g.getVarName("tagActionOffsets")).Op("=").Index(jen.Lit(numStates)).Index(jen.Lit(width)).Index(jen.Lit(maxActions)).Int().Values(offsetRows...),
 	)
 
 	return code
@@ -817,13 +792,6 @@ func (g *TDFAGenerator) getMaxAcceptActions() int {
 // generateMatchingLoop generates the main TDFA matching loop.
 // Optimized: uses array-based lookups instead of maps for zero allocations.
 func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
-	var inputAccess jen.Code
-	if g.isBytes {
-		inputAccess = jen.Id(codegen.InputName).Index(jen.Id("i"))
-	} else {
-		inputAccess = jen.Id(codegen.InputName).Index(jen.Id("i"))
-	}
-
 	tagCount := g.getTagCount()
 	maxTagActions := g.getMaxActionsPerTransition()
 	maxAcceptActions := g.getMaxAcceptActions()
@@ -843,13 +811,29 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 		setupAny = append(setupAny, jen.Id("tags").Index(jen.Lit(action.Tag)).Op("=").Id("start"))
 	}
 
+	// Delayed actions count runes. Keep enough recent byte positions to
+	// translate them without rescanning the input or allocating per match.
+	history := g.tagHistorySize()
+	position := func(offset jen.Code) jen.Code {
+		if history == 0 {
+			return jen.Id("i").Op("-").Add(offset)
+		}
+		index := jen.Parens(jen.Id("cursor").Op("+").Lit(history).Op("-").Add(offset)).Op("%").Lit(history)
+		return jen.Id("positions").Index(index)
+	}
+	savePosition := jen.Null()
+	if history > 0 {
+		savePosition = jen.Id("cursor").Op("=").Parens(jen.Id("cursor").Op("+").Lit(1)).Op("%").Lit(history).Line().
+			Id("positions").Index(jen.Id("cursor")).Op("=").Id("i")
+	}
+
 	// Generate tag action application code (array-based, no allocations)
 	var applyTagActions jen.Code
 	if maxTagActions > 0 {
 		applyTagActions = jen.Comment("Apply tag actions (array-based, zero allocations)").Line().
 			For(jen.Id("a").Op(":=").Lit(0), jen.Id("a").Op("<").Id(g.getVarName("tagActionCount")).Index(jen.Id("state")).Index(jen.Id("c")), jen.Id("a").Op("++")).Block(
 			jen.Id("tags").Index(jen.Id(g.getVarName("tagActionTags")).Index(jen.Id("state")).Index(jen.Id("c")).Index(jen.Id("a"))).Op("=").
-				Id("i").Op("+").Lit(1).Op("-").Id(g.getVarName("tagActionOffsets")).Index(jen.Id("state")).Index(jen.Id("c")).Index(jen.Id("a")),
+				Add(position(jen.Id(g.getVarName("tagActionOffsets")).Index(jen.Id("state")).Index(jen.Id("c")).Index(jen.Id("a")))),
 		)
 	} else {
 		applyTagActions = jen.Comment("No tag actions")
@@ -860,7 +844,7 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 	if maxAcceptActions > 0 {
 		applyAcceptActions = jen.For(jen.Id("a").Op(":=").Lit(0), jen.Id("a").Op("<").Id(g.getVarName("acceptActionCount")).Index(jen.Id("state")), jen.Id("a").Op("++")).Block(
 			jen.Id("tags").Index(jen.Id(g.getVarName("acceptActionTags")).Index(jen.Id("state")).Index(jen.Id("a"))).Op("=").
-				Id("i").Op("+").Lit(1).Op("-").Id(g.getVarName("acceptActionOffsets")).Index(jen.Id("state")).Index(jen.Id("a")),
+				Add(position(jen.Id(g.getVarName("acceptActionOffsets")).Index(jen.Id("state")).Index(jen.Id("a")))),
 		)
 	} else {
 		applyAcceptActions = jen.Null()
@@ -872,7 +856,6 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 		copyTagsCode[i] = jen.Id("matchTags").Index(jen.Lit(i)).Op("=").Id("tags").Index(jen.Lit(i))
 	}
 
-	// Build the outer loop body
 	// Build the outer loop body
 	outerLoopBody := []jen.Code{
 		jen.Id("state").Op(":=").Lit(0),
@@ -914,6 +897,12 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 		)
 	}
 
+	if history > 0 {
+		loopBlock = append(loopBlock,
+			jen.Id("positions").Op(":=").Index(jen.Lit(history)).Int().Values(jen.Id("start")),
+			jen.Id("cursor").Op(":=").Lit(0),
+		)
+	}
 	loopBlock = append(loopBlock,
 		jen.Comment("Reset tags for this attempt"),
 		jen.For(jen.Id("j").Op(":=").Range().Id("tags")).Block(
@@ -933,31 +922,28 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 			append([]jen.Code{jen.Id("matchEnd").Op("=").Id("start")}, copyTagsCode...)...,
 		),
 		jen.Line(),
-		jen.For(jen.Id("i").Op(":=").Id("start"), jen.Id("i").Op("<").Id(codegen.InputLenName), jen.Id("i").Op("++")).Block(
-			jen.Id("c").Op(":=").Add(inputAccess),
-			jen.If(jen.Id("c").Op(">=").Lit(MaxASCIIRune)).Block(
-				jen.Break(), // Non-ASCII, exit
-			),
-			jen.Line(),
+		jen.For(jen.Id("i").Op(":=").Id("start"), jen.Id("i").Op("<").Id(codegen.InputLenName), jen.Empty()).Block(
+			g.generateReadColumn(),
 			jen.Comment("Look up transition (array-based for speed)"),
 			jen.Id("nextState").Op(":=").Id(g.getVarName("transitions")).Index(jen.Id("state")).Index(jen.Id("c")),
 			jen.If(jen.Id("nextState").Op("<").Lit(0)).Block(
 				jen.Break(),
 			),
 			jen.Line(),
+			savePosition,
 			applyTagActions,
 			jen.Line(),
 			jen.Id("state").Op("=").Id("nextState"),
 			jen.If(jen.Id(g.getVarName("acceptStates")).Index(jen.Id("state"))).Block(
 				append([]jen.Code{
 					applyAcceptActions,
-					jen.Id("matchEnd").Op("=").Id("i").Op("+").Lit(1),
+					jen.Id("matchEnd").Op("=").Id("i"),
 				}, copyTagsCode...)...,
 			),
-			jen.If(jen.Id("i").Op("==").Id(codegen.InputLenName).Op("-").Lit(1).Op("&&").Id(g.getVarName("acceptStatesEOT")).Index(jen.Id("state"))).Block(
+			jen.If(jen.Id("i").Op("==").Id(codegen.InputLenName).Op("&&").Id(g.getVarName("acceptStatesEOT")).Index(jen.Id("state"))).Block(
 				append([]jen.Code{
 					applyAcceptActions,
-					jen.Id("matchEnd").Op("=").Id("i").Op("+").Lit(1),
+					jen.Id("matchEnd").Op("=").Id("i"),
 				}, copyTagsCode...)...,
 			),
 		),
@@ -974,8 +960,17 @@ func (g *TDFAGenerator) generateMatchingLoop() []jen.Code {
 		),
 	)
 
+	// Only a rune-aware program can mistake a continuation byte for RuneError.
+	retry := jen.Id("start").Op("++")
+	if len(g.alphabet.ends) > 0 {
+		retry = jen.Empty()
+		loopBlock = append(loopBlock,
+			jen.If(jen.Id("start").Op("==").Id(codegen.InputLenName)).Block(jen.Break()),
+			g.compiler.generateAdvanceRune("start", g.isBytes),
+		)
+	}
 	outerLoopBody = append(outerLoopBody,
-		jen.For(jen.Id("start").Op(":=").Id("from"), jen.Id("start").Op("<=").Id(codegen.InputLenName), jen.Id("start").Op("++")).Block(loopBlock...),
+		jen.For(jen.Id("start").Op(":=").Id("from"), jen.Id("start").Op("<=").Id(codegen.InputLenName), retry).Block(loopBlock...),
 		jen.Return(jen.Lit(-1), jen.Lit(-1), jen.False()),
 	)
 
