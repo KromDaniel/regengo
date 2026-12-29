@@ -476,6 +476,24 @@ var parityCases = []parityCase{
 		},
 		extra: []string{"Kz", "kKz", "kk"},
 	},
+	{
+		name:     "tdfaRuneCaptures",
+		pattern:  `(\p{L}+):(.)(.)$`,
+		variants: []parityVariant{pv(engineTDFA, markerBacktracking, markerTDFA)},
+		extra:    []string{"😀aé中:€😀", "é:x界", "a:é\n", "x:😀", "a:é€!中:甲乙"},
+	},
+	{
+		name:     "tdfaRuneError",
+		pattern:  `([\x{FFFD}z])`,
+		variants: []parityVariant{pv(engineTDFA, markerBacktracking, markerTDFA)},
+		extra:    []string{"é", "😀", "é�", "a\xffb", "é\xff�", "\xe2\x82"},
+	},
+	{
+		name:     "tdfaDelayedRuneTags",
+		pattern:  `(é😀)a|(é)😀b`,
+		variants: []parityVariant{pv(engineTDFA, markerBacktracking, markerTDFA)},
+		extra:    []string{"é😀a", "é😀b", "中é😀bé😀a", "é😀é😀a"},
+	},
 }
 
 // Method names, in the order they are reported. Used in driver output and in
@@ -497,61 +515,9 @@ var parityMethods = []string{
 
 type divKey struct{ variant, method string }
 
-// Tags for knownDivergence entries.
-const (
-	// tagIssue41: the TDFA Find engine matches bytes, not runes, so it misses
-	// non-ASCII input (fold orbit members such as U+212A, U+017F, plus literals
-	// like é and classes like [^,]). Delete the entries when #41 lands.
-	tagIssue41 = "issue41"
-)
-
-// knownDivergence parks divergences from the standard library that are not part
-// of issue #37 (see the issue41 entries in buildKnownDivergence).
-// TestStdlibParity fails on a divergence that is not listed here, and also on a
-// listed entry that no longer diverges (so entries cannot go stale).
-var knownDivergence = buildKnownDivergence()
-
-func known(m map[divKey]string, tag, variant string, methods ...string) {
-	for _, method := range methods {
-		m[divKey{variant: variant, method: method}] = tag
-	}
-}
-
-func buildKnownDivergence() map[divKey]string {
-	m := map[divKey]string{}
-
-	find := []string{"FindString", "FindBytes"}
-	findAll := []string{
-		"FindAllString(n=-1)", "FindAllString(n=2)",
-		"FindAllBytes(n=-1)", "FindAllBytes(n=2)",
-		"FindAllStringAppend(n=-1)", "FindAllStringAppend(n=2)",
-		"FindAllBytesAppend(n=-1)", "FindAllBytesAppend(n=2)",
-	}
-	findAndAll := append(append([]string{}, find...), findAll...)
-
-	// Issue #41: the TDFA Find engine is byte-based: non-ASCII literals never
-	// match and classes like [^,] only see single bytes (eAcute, notComma Find*).
-	for _, v := range []string{
-		"eAcute/ForceBacktracking", "eAcute/default",
-		"notComma/ForceBacktracking", "notComma/default",
-	} {
-		known(m, tagIssue41, v, findAndAll...)
-	}
-
-	// Issue #41 for case-folded literals whose fold orbit has a non-ASCII member
-	// (and so only match on TDFA via their ASCII members). foldA is all-ASCII
-	// and fully enforced on TDFA.
-	for _, v := range []string{
-		"foldK/ForceTDFA", "foldS/ForceTDFA", "foldE/ForceTDFA", "foldKZ/ForceTDFA",
-		"foldMix/ForceTDFA", "foldCafe/ForceTDFA",
-		"foldRisk/default", "foldRisk/ForceThompson", "foldRisk/ForceBacktracking",
-		"foldRisk/ForceTNFA", "foldRisk/ForceTDFA",
-	} {
-		known(m, tagIssue41, v, findAndAll...)
-	}
-
-	return m
-}
+// Keep the exception list empty unless a new divergence is explicitly tracked.
+// TestStdlibParity also rejects stale entries.
+var knownDivergence = map[divKey]string{}
 
 func parityVariantName(c parityCase, v parityVariant) string {
 	return c.name + "/" + string(v.engine)
