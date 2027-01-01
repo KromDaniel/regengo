@@ -145,8 +145,8 @@ func TestAttemptStartUnanchored(t *testing.T) {
 				header  string
 				isBytes bool
 			}{
-				{"func (Test) FindStringReuse(", false},
-				{"func (Test) FindBytesReuse(", true},
+				{"func (Test) findStringInternal(", false},
+				{"func (Test) findBytesInternal(", true},
 			}
 			if tt.match {
 				headers = []struct {
@@ -160,7 +160,7 @@ func TestAttemptStartUnanchored(t *testing.T) {
 			for _, h := range headers {
 				body := funcBody(t, src, h.header)
 				wants := append([]string{"attemptStart := offset", "offset = attemptStart", "if attemptStart < l {"}, tt.extra(h.isBytes)...)
-				if tt.name == "find_memo" && strings.Contains(body, "findStringInternal") {
+				if tt.name == "find_memo" && c.useTDFAForCaptures {
 					t.Fatalf("%s: routed to TDFA, not memoized backtracking", h.header)
 				}
 				for _, w := range wants {
@@ -196,8 +196,8 @@ func TestAttemptStartAnchored(t *testing.T) {
 	}{
 		{"match_alt", `^[0-9]+x`, forceBacktracking, []string{"func (Test) MatchString(", "func (Test) MatchBytes("}},
 		{"match_noalt", `^abé`, nil, []string{"func (Test) MatchString(", "func (Test) MatchBytes("}},
-		{"find_array", `^a(b|c)?(d|e)?(f|g)?z`, nil, []string{"func (Test) FindStringReuse(", "func (Test) FindBytesReuse("}},
-		{"find_noalt", `^(ab)é`, nil, []string{"func (Test) FindStringReuse(", "func (Test) FindBytesReuse("}},
+		{"find_array", `^a(b|c)?(d|e)?(f|g)?z`, nil, []string{"func (Test) findStringInternal(", "func (Test) findBytesInternal("}},
+		{"find_noalt", `^(ab)é`, nil, []string{"func (Test) findStringInternal(", "func (Test) findBytesInternal("}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -244,7 +244,7 @@ func TestRuneAnyDecodesRune(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.pattern, func(t *testing.T) {
 			_, src := generateSource(t, tt.pattern, forceBacktracking)
-			sh, bh := "func (Test) FindStringReuse(", "func (Test) FindBytesReuse("
+			sh, bh := "func (Test) findStringInternal(", "func (Test) findBytesInternal("
 			if tt.match {
 				sh, bh = "func (Test) MatchString(", "func (Test) MatchBytes("
 			}

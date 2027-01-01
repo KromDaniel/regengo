@@ -143,7 +143,7 @@ func (c *Compiler) generateBacktrackingWithCaptures(isBytes bool) []jen.Code {
 		clearCaptureStack: !c.usePerCaptureCheckpointing, // per-capture mode doesn't use captureStack
 		isBytes:           isBytes,
 	})
-	retryBlock = append(retryBlock, jen.Return(jen.Nil(), jen.False()))
+	retryBlock = append(retryBlock, jen.Return(jen.Lit(0), jen.Lit(0), jen.False()))
 
 	// Per-capture checkpointing mode: loop to process capture restores (type=2)
 	// until we find an Alt backtrack point (type=0)

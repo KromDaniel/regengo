@@ -8,62 +8,51 @@ import (
 	"github.com/dave/jennifer/jen"
 )
 
-// generateFindStringFunction generates the FindString method with captures.
-func (c *Compiler) generateFindStringFunction(structName string) error {
-	// Generate FindStringReuse first
-	code, err := c.generateFindReuseFunction(structName, false)
-	if err != nil {
-		return err
+// Both capture engines return the span in the original input. The public
+// Find methods start at zero, while replacement can resume after a match
+// without losing the left context needed by anchors and word boundaries.
+func (c *Compiler) generateFindMethods(structName string, isBytes bool, code []jen.Code) {
+	kind, inputType := "String", jen.String()
+	if isBytes {
+		kind, inputType = "Bytes", jen.Index().Byte()
 	}
+	internal := "find" + kind + "Internal"
+	reuse := "Find" + kind + "Reuse"
 
-	c.method("FindStringReuse").
-		Params(jen.Id(codegen.InputName).String(), jen.Id("r").Op("*").Id(structName)).
-		Params(jen.Op("*").Id(structName), jen.Bool()).
+	c.method(internal).
+		Params(jen.Id(codegen.InputName).Add(inputType), jen.Id("from").Int(), jen.Id("r").Op("*").Id(structName)).
+		Params(jen.Int(), jen.Int(), jen.Bool()).
 		Block(code...)
 
-	// Generate FindString that calls FindStringReuse
-	c.file.Func().
-		Params(jen.Id("r").Id(c.config.Name)).
-		Id("FindString").
-		Params(jen.Id(codegen.InputName).String()).
+	c.method(reuse).
+		Params(jen.Id(codegen.InputName).Add(inputType), jen.Id("dst").Op("*").Id(structName)).
 		Params(jen.Op("*").Id(structName), jen.Bool()).
 		Block(
-			jen.Return(jen.Id("r").Dot("FindStringReuse").Call(
-				jen.Id(codegen.InputName),
-				jen.Nil(),
-			)),
+			// Allocate a result only after a match, even when dst is nil.
+			jen.Var().Id("scratch").Id(structName),
+			jen.Id("r").Op(":=").Id("dst"),
+			jen.If(jen.Id("r").Op("==").Nil()).Block(
+				jen.Id("r").Op("=").Op("&").Id("scratch"),
+			),
+			jen.List(jen.Id("_"), jen.Id("_"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot(internal).Call(
+				jen.Id(codegen.InputName), jen.Lit(0), jen.Id("r"),
+			),
+			jen.If(jen.Op("!").Id("ok")).Block(
+				jen.Return(jen.Nil(), jen.False()),
+			),
+			jen.If(jen.Id("dst").Op("==").Nil()).Block(
+				jen.Id("dst").Op("=").New(jen.Id(structName)),
+				jen.Op("*").Id("dst").Op("=").Id("scratch"),
+			),
+			jen.Return(jen.Id("dst"), jen.True()),
 		)
 
-	return nil
-}
-
-// generateFindBytesFunction generates the FindBytes method with captures.
-func (c *Compiler) generateFindBytesFunction(structName string) error {
-	// Generate FindBytesReuse first
-	code, err := c.generateFindReuseFunction(structName, true)
-	if err != nil {
-		return err
-	}
-
-	c.method("FindBytesReuse").
-		Params(jen.Id(codegen.InputName).Index().Byte(), jen.Id("r").Op("*").Id(structName)).
-		Params(jen.Op("*").Id(structName), jen.Bool()).
-		Block(code...)
-
-	// Generate FindBytes that calls FindBytesReuse
-	c.file.Func().
-		Params(jen.Id("r").Id(c.config.Name)).
-		Id("FindBytes").
-		Params(jen.Id(codegen.InputName).Index().Byte()).
+	c.method("Find"+kind).
+		Params(jen.Id(codegen.InputName).Add(inputType)).
 		Params(jen.Op("*").Id(structName), jen.Bool()).
 		Block(
-			jen.Return(jen.Id("r").Dot("FindBytesReuse").Call(
-				jen.Id(codegen.InputName),
-				jen.Nil(),
-			)),
+			jen.Return(jen.Id(c.config.Name).Values().Dot(reuse).Call(jen.Id(codegen.InputName), jen.Nil())),
 		)
-
-	return nil
 }
 
 // generateFindAllStringFunction generates the FindAllString method with captures.
@@ -523,7 +512,12 @@ func (c *Compiler) generateFindReuseFunction(structName string, isBytes bool) ([
 		// Initialize length
 		jen.Id(codegen.InputLenName).Op(":=").Len(jen.Id(codegen.InputName)),
 		// Initialize offset
-		jen.Id(codegen.OffsetName).Op(":=").Lit(0),
+		jen.Id(codegen.OffsetName).Op(":=").Id("from"),
+	}
+	if c.isAnchored {
+		code = append(code, jen.If(jen.Id("from").Op(">").Lit(0)).Block(
+			jen.Return(jen.Lit(0), jen.Lit(0), jen.False()),
+		))
 	}
 	// Start offset of the current attempt; retries resume from here, not from
 	// the offset where the last path died.
@@ -574,14 +568,14 @@ func (c *Compiler) generateFindReuseFunction(structName string, isBytes bool) ([
 
 	code = append(code,
 		// Set captures[0] to mark start of first match attempt
-		jen.Id(codegen.CapturesName).Index(jen.Lit(0)).Op("=").Lit(0),
+		jen.Id(codegen.CapturesName).Index(jen.Lit(0)).Op("=").Id("from"),
 		// Initialize next instruction
 		jen.Id(codegen.NextInstructionName).Op(":=").Lit(int(c.config.Program.Start)),
 		// Jump to step selector
 		jen.Goto().Id(codegen.StepSelectName),
 	)
 
-	// Add backtracking logic (with nil return for captures)
+	// Add backtracking logic
 	// Only if backtracking is needed
 	if c.needsBacktracking {
 		code = append(code, c.generateBacktrackingWithCaptures(isBytes)...)
@@ -592,7 +586,7 @@ func (c *Compiler) generateFindReuseFunction(structName string, isBytes bool) ([
 		// If not anchored, we must retry from the next attempt start
 		fallback = append(fallback, c.generateRetryBlock(retryOpts{withCaptures: true, isBytes: isBytes})...)
 
-		fallback = append(fallback, jen.Return(jen.Nil(), jen.False()))
+		fallback = append(fallback, jen.Return(jen.Lit(0), jen.Lit(0), jen.False()))
 		code = append(code, fallback...)
 	}
 
@@ -619,7 +613,7 @@ func (c *Compiler) generateInstructionsWithCapturesReuse(structName string, isBy
 
 		if inst.Op == syntax.InstMatch {
 			// Special handling for Match instruction with struct reuse
-			instCode, err = c.generateMatchInstWithCapturesReuse(uint32(i), structName, isBytes)
+			instCode, err = c.generateMatchInstWithCapturesReuse(uint32(i), isBytes)
 		} else {
 			// Use regular instruction generation for other instructions
 			instCode, err = c.generateInstructionWithCaptures(uint32(i), &inst, structName, isBytes)
@@ -635,7 +629,7 @@ func (c *Compiler) generateInstructionsWithCapturesReuse(structName string, isBy
 }
 
 // generateMatchInstWithCapturesReuse generates code for InstMatch with struct reuse.
-func (c *Compiler) generateMatchInstWithCapturesReuse(id uint32, structName string, isBytes bool) ([]jen.Code, error) {
+func (c *Compiler) generateMatchInstWithCapturesReuse(id uint32, isBytes bool) ([]jen.Code, error) {
 	label := jen.Id(codegen.InstructionName(id)).Op(":")
 
 	// Build field assignments for the result struct
@@ -711,17 +705,13 @@ func (c *Compiler) generateMatchInstWithCapturesReuse(id uint32, structName stri
 	blockCode := []jen.Code{
 		// Set captures[1] to mark end of match
 		jen.Id(codegen.CapturesName).Index(jen.Lit(1)).Op("=").Id(codegen.OffsetName),
-		// Check if r is nil, if so create new struct
-		jen.If(jen.Id("r").Op("==").Nil()).Block(
-			jen.Id("r").Op("=").Op("&").Id(structName).Values(),
-		),
 	}
 
 	// Add field assignments
 	blockCode = append(blockCode, fieldAssignments...)
 
 	// Return the result
-	blockCode = append(blockCode, jen.Return(jen.Id("r"), jen.True()))
+	blockCode = append(blockCode, jen.Return(jen.Id(codegen.CapturesName).Index(jen.Lit(0)), jen.Id(codegen.OffsetName), jen.True()))
 
 	return []jen.Code{
 		label,
@@ -743,7 +733,7 @@ func (c *Compiler) generateInstructionWithCaptures(id uint32, inst *syntax.Inst,
 	case syntax.InstFail:
 		return []jen.Code{
 			label,
-			jen.Block(jen.Return(jen.Nil(), jen.False())),
+			jen.Block(jen.Return(jen.Lit(0), jen.Lit(0), jen.False())),
 		}, nil
 
 	case syntax.InstRune:
