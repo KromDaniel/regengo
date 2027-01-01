@@ -51,7 +51,8 @@ const (
 	markerTDFA            = "tdfa"
 	markerTNFA            = "tnfa"
 	parityMatchFuncHeader = "func (R) MatchString("
-	parityFindFuncHeader  = "func (R) FindStringReuse("
+	// FindStringReuse delegates to this method for every capture engine.
+	parityFindFuncHeader = "func (R) findStringInternal("
 )
 
 type parityVariant struct {
@@ -807,16 +808,16 @@ func matchMarkerError(engine, body string) string {
 func findMarkerError(engine, body string) string {
 	switch engine {
 	case markerTDFA:
-		if !strings.Contains(body, "findStringInternal") {
-			return `marker "findStringInternal" not found`
+		if !strings.Contains(body, "matchTags") {
+			return `marker "matchTags" not found`
 		}
 	case markerTNFA:
-		if !strings.Contains(body, "visited") || strings.Contains(body, "findStringInternal") {
-			return `TNFA markers wrong (want "visited", no "findStringInternal")`
+		if !strings.Contains(body, "visited") || strings.Contains(body, "matchTags") {
+			return `TNFA markers wrong (want "visited", no "matchTags")`
 		}
 	case markerBacktracking:
-		if !strings.Contains(body, "TryFallback") || strings.Contains(body, "findStringInternal") {
-			return `backtracking markers wrong (want "TryFallback", no "findStringInternal")`
+		if !strings.Contains(body, "TryFallback") || strings.Contains(body, "matchTags") {
+			return `backtracking markers wrong (want "TryFallback", no "matchTags")`
 		}
 	}
 	return ""
@@ -968,9 +969,9 @@ func TestStdlibParity(t *testing.T) {
 				t.Errorf("%s: expected %s engine for MatchString: %s", name, v.matchEngine, msg)
 			}
 			if body, ok := parityFuncBody(findSrc, parityFindFuncHeader); !ok {
-				t.Errorf("%s: FindStringReuse function not found in generated code", name)
+				t.Errorf("%s: findStringInternal function not found in generated code", name)
 			} else if msg := findMarkerError(v.findEngine, body); msg != "" {
-				t.Errorf("%s: expected %s engine for FindStringReuse: %s", name, v.findEngine, msg)
+				t.Errorf("%s: expected %s engine for findStringInternal: %s", name, v.findEngine, msg)
 			}
 
 			variants = append(variants, dv)

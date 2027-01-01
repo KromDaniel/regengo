@@ -19,9 +19,11 @@ func (c *Compiler) generateCaptureFunctions() error {
 	c.generateCaptureStructBytes(bytesStructName)
 
 	// Generate FindString method
-	if err := c.generateFindStringFunction(structName); err != nil {
+	findString, err := c.generateFindReuseFunction(structName, false)
+	if err != nil {
 		return fmt.Errorf("failed to generate FindString: %w", err)
 	}
+	c.generateFindMethods(structName, false, findString)
 
 	// Generate FindAllString method
 	if err := c.generateFindAllStringFunction(structName); err != nil {
@@ -29,9 +31,11 @@ func (c *Compiler) generateCaptureFunctions() error {
 	}
 
 	// Generate FindBytes method with bytes struct (zero-copy)
-	if err := c.generateFindBytesFunction(bytesStructName); err != nil {
+	findBytes, err := c.generateFindReuseFunction(bytesStructName, true)
+	if err != nil {
 		return fmt.Errorf("failed to generate FindBytes: %w", err)
 	}
+	c.generateFindMethods(bytesStructName, true, findBytes)
 
 	// Generate FindAllBytes method with bytes struct (zero-copy)
 	if err := c.generateFindAllBytesFunction(bytesStructName); err != nil {

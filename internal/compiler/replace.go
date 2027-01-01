@@ -82,6 +82,40 @@ func (c *Compiler) generateCaptureByIndexHelper() {
 	c.file.Line()
 }
 
+// generateReplaceAllLoop keeps the search cursor separate from the end of
+// the copied input. A zero-width match advances the search by a rune, but
+// the intervening text must still be included in the output.
+func (c *Compiler) generateReplaceAllLoop(isBytes bool, expand jen.Code) jen.Code {
+	internal := "findStringInternal"
+	prefix := jen.Id("input").Index(jen.Id("lastEnd"), jen.Id("start"))
+	write := jen.Id("result").Dot("WriteString").Call(prefix)
+	if isBytes {
+		internal = "findBytesInternal"
+		write = jen.Id("result").Op("=").Append(jen.Id("result"), prefix.Op("..."))
+	}
+
+	return jen.For().Block(
+		jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot(internal).Call(
+			jen.Id("input"), jen.Id("pos"), jen.Op("&").Id("match"),
+		),
+		jen.If(jen.Op("!").Id("ok")).Block(jen.Break()),
+		// Like regexp.ReplaceAll, ignore an empty match immediately after
+		// a previous match, but accept the one at the start of the input.
+		jen.If(jen.Id("end").Op(">").Id("lastEnd").Op("||").Id("start").Op("==").Lit(0)).Block(
+			write,
+			expand,
+		),
+		jen.Id("lastEnd").Op("=").Id("end"),
+		jen.If(jen.Id("end").Op(">").Id("pos")).Block(
+			jen.Id("pos").Op("=").Id("end"),
+		).Else().If(jen.Id("pos").Op("<").Len(jen.Id("input"))).Block(
+			c.generateAdvanceRune("pos", isBytes),
+		).Else().Block(
+			jen.Break(),
+		),
+	)
+}
+
 // generateReplaceAllString generates ReplaceAllString method.
 func (c *Compiler) generateReplaceAllString() {
 	structName := fmt.Sprintf("%sResult", c.config.Name)
@@ -105,60 +139,12 @@ func (c *Compiler) generateReplaceAllString() {
 			// Initialize result builder
 			jen.Var().Id("result").Qual("strings", "Builder"),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(structName),
+			jen.Var().Id("match").Id(structName),
 			jen.Line(),
 
 			// Find all matches
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				// Find next match
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				// Find match position in remaining string
-				jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(), // Should not happen
-				),
-				jen.Line(),
-
-				// Calculate absolute positions
-				jen.Id("matchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("matchEnd").Op(":=").Id("matchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				// Write prefix (non-matching part)
-				jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("matchStart"))),
-				jen.Line(),
-
-				// Expand template
-				c.generateTemplateExpansionString(jen.Id("match")),
-				jen.Line(),
-
-				// Update positions
-				jen.Id("lastEnd").Op("=").Id("matchEnd"),
-				jen.If(jen.Len(jen.Id("match").Dot("Match")).Op(">").Lit(0)).Block(
-					jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op(":")),
-					jen.Id("offset").Op("=").Id("matchEnd"),
-				).Else().Block(
-					// Empty match - advance by 1 to avoid infinite loop
-					jen.If(jen.Id("matchEnd").Op("<").Len(jen.Id("input"))).Block(
-						jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op("+").Lit(1).Op(":")),
-						jen.Id("offset").Op("=").Id("matchEnd").Op("+").Lit(1),
-					).Else().Block(
-						jen.Break(),
-					),
-				),
-			),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(false, c.generateTemplateExpansionString(jen.Id("match"))),
 			jen.Line(),
 
 			// Write suffix
@@ -213,55 +199,12 @@ func (c *Compiler) generateReplaceAllBytesAppend() {
 			// Initialize - use buf[:0] to reset length while keeping capacity for zero-alloc
 			jen.Id("result").Op(":=").Id("buf").Index(jen.Op(":").Lit(0)),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(bytesStructName),
+			jen.Var().Id("match").Id(bytesStructName),
 			jen.Line(),
 
 			// Find all matches
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("matchEnd").Op(":=").Id("matchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				// Append prefix
-				jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("matchStart")).Op("...")),
-				jen.Line(),
-
-				// Expand template
-				c.generateTemplateExpansionBytes(jen.Id("match")),
-				jen.Line(),
-
-				jen.Id("lastEnd").Op("=").Id("matchEnd"),
-				jen.If(jen.Len(jen.Id("match").Dot("Match")).Op(">").Lit(0)).Block(
-					jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op(":")),
-					jen.Id("offset").Op("=").Id("matchEnd"),
-				).Else().Block(
-					jen.If(jen.Id("matchEnd").Op("<").Len(jen.Id("input"))).Block(
-						jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op("+").Lit(1).Op(":")),
-						jen.Id("offset").Op("=").Id("matchEnd").Op("+").Lit(1),
-					).Else().Block(
-						jen.Break(),
-					),
-				),
-			),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(true, c.generateTemplateExpansionBytes(jen.Id("match"))),
 			jen.Line(),
 
 			// Append suffix
@@ -290,30 +233,23 @@ func (c *Compiler) generateReplaceFirstString() {
 			),
 			jen.Line(),
 
-			jen.Var().Id("r").Id(structName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(structName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findStringInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
 				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
-			jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Id("input")),
-			),
-			jen.Line(),
-
 			jen.Var().Id("result").Qual("strings", "Builder"),
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("matchIdx"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("start"))),
 			jen.Line(),
 
 			c.generateTemplateExpansionString(jen.Id("match")),
 			jen.Line(),
 
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("end").Op(":"))),
 			jen.Return(jen.Id("result").Dot("String").Call()),
 		)
 	c.file.Line()
@@ -338,30 +274,23 @@ func (c *Compiler) generateReplaceFirstBytes() {
 			),
 			jen.Line(),
 
-			jen.Var().Id("r").Id(bytesStructName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(bytesStructName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findBytesInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
-			),
-			jen.Line(),
-
-			jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
+				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
 			jen.Var().Id("result").Index().Byte(),
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("matchIdx")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("start")).Op("...")),
 			jen.Line(),
 
 			c.generateTemplateExpansionBytes(jen.Id("match")),
 			jen.Line(),
 
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("end").Op(":")).Op("...")),
 			jen.Return(jen.Id("result")),
 		)
 	c.file.Line()
@@ -488,52 +417,11 @@ func (c *Compiler) generatePrecompiledReplaceAllString(index int, tmpl *ParsedTe
 		Block(
 			jen.Var().Id("result").Qual("strings", "Builder"),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(structName),
+			jen.Var().Id("match").Id(structName),
 			jen.Line(),
 
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("matchEnd").Op(":=").Id("matchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("matchStart"))),
-				jen.Line(),
-
-				// Inlined template expansion
-				c.generateInlinedTemplateExpansionString(tmpl, jen.Id("match")),
-
-				jen.Id("lastEnd").Op("=").Id("matchEnd"),
-				jen.If(jen.Len(jen.Id("match").Dot("Match")).Op(">").Lit(0)).Block(
-					jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op(":")),
-					jen.Id("offset").Op("=").Id("matchEnd"),
-				).Else().Block(
-					jen.If(jen.Id("matchEnd").Op("<").Len(jen.Id("input"))).Block(
-						jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op("+").Lit(1).Op(":")),
-						jen.Id("offset").Op("=").Id("matchEnd").Op("+").Lit(1),
-					).Else().Block(
-						jen.Break(),
-					),
-				),
-			),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(false, c.generateInlinedTemplateExpansionString(tmpl, jen.Id("match"))),
 			jen.Line(),
 
 			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("lastEnd").Op(":"))),
@@ -577,52 +465,11 @@ func (c *Compiler) generatePrecompiledReplaceAllBytesAppend(index int, tmpl *Par
 			// Use buf[:0] to reset length while keeping capacity for zero-alloc
 			jen.Id("result").Op(":=").Id("buf").Index(jen.Op(":").Lit(0)),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(bytesStructName),
+			jen.Var().Id("match").Id(bytesStructName),
 			jen.Line(),
 
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("matchEnd").Op(":=").Id("matchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("matchStart")).Op("...")),
-				jen.Line(),
-
-				// Inlined template expansion
-				c.generateInlinedTemplateExpansionBytes(tmpl, jen.Id("match")),
-
-				jen.Id("lastEnd").Op("=").Id("matchEnd"),
-				jen.If(jen.Len(jen.Id("match").Dot("Match")).Op(">").Lit(0)).Block(
-					jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op(":")),
-					jen.Id("offset").Op("=").Id("matchEnd"),
-				).Else().Block(
-					jen.If(jen.Id("matchEnd").Op("<").Len(jen.Id("input"))).Block(
-						jen.Id("remaining").Op("=").Id("input").Index(jen.Id("matchEnd").Op("+").Lit(1).Op(":")),
-						jen.Id("offset").Op("=").Id("matchEnd").Op("+").Lit(1),
-					).Else().Block(
-						jen.Break(),
-					),
-				),
-			),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(true, c.generateInlinedTemplateExpansionBytes(tmpl, jen.Id("match"))),
 			jen.Line(),
 
 			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("lastEnd").Op(":")).Op("...")),
@@ -641,30 +488,23 @@ func (c *Compiler) generatePrecompiledReplaceFirstString(index int, tmpl *Parsed
 		Params(jen.Id("input").String()).
 		Params(jen.String()).
 		Block(
-			jen.Var().Id("r").Id(structName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(structName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findStringInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
 				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
-			jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Id("input")),
-			),
-			jen.Line(),
-
 			jen.Var().Id("result").Qual("strings", "Builder"),
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("matchIdx"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("start"))),
 			jen.Line(),
 
 			// Inlined template expansion
 			c.generateInlinedTemplateExpansionString(tmpl, jen.Id("match")),
 
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("end").Op(":"))),
 			jen.Return(jen.Id("result").Dot("String").Call()),
 		)
 	c.file.Line()
@@ -680,30 +520,23 @@ func (c *Compiler) generatePrecompiledReplaceFirstBytes(index int, tmpl *ParsedT
 		Params(jen.Id("input").Index().Byte()).
 		Params(jen.Index().Byte()).
 		Block(
-			jen.Var().Id("r").Id(bytesStructName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(bytesStructName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findBytesInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
-			),
-			jen.Line(),
-
-			jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
+				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
 			jen.Var().Id("result").Index().Byte(),
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("matchIdx")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("start")).Op("...")),
 			jen.Line(),
 
 			// Inlined template expansion
 			c.generateInlinedTemplateExpansionBytes(tmpl, jen.Id("match")),
 
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("end").Op(":")).Op("...")),
 			jen.Return(jen.Id("result")),
 		)
 	c.file.Line()
@@ -981,56 +814,23 @@ func (c *Compiler) generateCompiledReplaceAllString() {
 		Block(
 			jen.Var().Id("result").Qual("strings", "Builder"),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(resultStructName),
+			jen.Var().Id("match").Id(resultStructName),
 			jen.Line(),
 
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("absMatchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("absMatchEnd").Op(":=").Id("absMatchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("absMatchStart"))),
-				jen.Line(),
-
-				// Expand template using segments
-				jen.For(jen.List(jen.Id("_"), jen.Id("seg")).Op(":=").Range().Id("t").Dot("segments")).Block(
-					jen.Switch(jen.Id("seg").Dot("Type")).Block(
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentLiteral")).Block(
-							jen.Id("result").Dot("WriteString").Call(jen.Id("seg").Dot("Literal")),
-						),
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentFullMatch")).Block(
-							jen.Id("result").Dot("WriteString").Call(jen.Id("match").Dot("Match")),
-						),
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentCaptureIndex")).Block(
-							jen.Id("result").Dot("WriteString").Call(jen.Id("match").Dot("CaptureByIndex").Call(jen.Id("seg").Dot("CaptureIndex"))),
-						),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(false, jen.For(jen.List(jen.Id("_"), jen.Id("seg")).Op(":=").Range().Id("t").Dot("segments")).Block(
+				jen.Switch(jen.Id("seg").Dot("Type")).Block(
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentLiteral")).Block(
+						jen.Id("result").Dot("WriteString").Call(jen.Id("seg").Dot("Literal")),
+					),
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentFullMatch")).Block(
+						jen.Id("result").Dot("WriteString").Call(jen.Id("match").Dot("Match")),
+					),
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentCaptureIndex")).Block(
+						jen.Id("result").Dot("WriteString").Call(jen.Id("match").Dot("CaptureByIndex").Call(jen.Id("seg").Dot("CaptureIndex"))),
 					),
 				),
-				jen.Line(),
-
-				jen.Id("lastEnd").Op("=").Id("absMatchEnd"),
-				jen.Id("remaining").Op("=").Id("input").Index(jen.Id("absMatchEnd").Op(":")),
-				jen.Id("offset").Op("=").Id("absMatchEnd"),
-			),
+			)),
 			jen.Line(),
 
 			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("lastEnd").Op(":"))),
@@ -1065,56 +865,23 @@ func (c *Compiler) generateCompiledReplaceAllBytes() {
 		Block(
 			jen.Id("result").Op(":=").Id("buf").Index(jen.Op(":").Lit(0)),
 			jen.Id("lastEnd").Op(":=").Lit(0),
-			jen.Var().Id("r").Id(resultStructName),
+			jen.Var().Id("match").Id(resultStructName),
 			jen.Line(),
 
-			jen.Id("remaining").Op(":=").Id("input"),
-			jen.Id("offset").Op(":=").Lit(0),
-			jen.Line(),
-
-			jen.For().Block(
-				jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-					jen.Id("remaining"),
-					jen.Op("&").Id("r"),
-				),
-				jen.If(jen.Op("!").Id("ok")).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("remaining"), jen.Id("match").Dot("Match")),
-				jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-					jen.Break(),
-				),
-				jen.Line(),
-
-				jen.Id("absMatchStart").Op(":=").Id("offset").Op("+").Id("matchIdx"),
-				jen.Id("absMatchEnd").Op(":=").Id("absMatchStart").Op("+").Len(jen.Id("match").Dot("Match")),
-				jen.Line(),
-
-				jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("lastEnd").Op(":").Id("absMatchStart")).Op("...")),
-				jen.Line(),
-
-				// Expand template using segments
-				jen.For(jen.List(jen.Id("_"), jen.Id("seg")).Op(":=").Range().Id("t").Dot("segments")).Block(
-					jen.Switch(jen.Id("seg").Dot("Type")).Block(
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentLiteral")).Block(
-							jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("seg").Dot("Literal").Op("...")),
-						),
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentFullMatch")).Block(
-							jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("match").Dot("Match").Op("...")),
-						),
-						jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentCaptureIndex")).Block(
-							jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("match").Dot("CaptureByIndex").Call(jen.Id("seg").Dot("CaptureIndex")).Op("...")),
-						),
+			jen.Id("pos").Op(":=").Lit(0),
+			c.generateReplaceAllLoop(true, jen.For(jen.List(jen.Id("_"), jen.Id("seg")).Op(":=").Range().Id("t").Dot("segments")).Block(
+				jen.Switch(jen.Id("seg").Dot("Type")).Block(
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentLiteral")).Block(
+						jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("seg").Dot("Literal").Op("...")),
+					),
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentFullMatch")).Block(
+						jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("match").Dot("Match").Op("...")),
+					),
+					jen.Case(jen.Qual("github.com/KromDaniel/regengo/replace", "SegmentCaptureIndex")).Block(
+						jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("match").Dot("CaptureByIndex").Call(jen.Id("seg").Dot("CaptureIndex")).Op("...")),
 					),
 				),
-				jen.Line(),
-
-				jen.Id("lastEnd").Op("=").Id("absMatchEnd"),
-				jen.Id("remaining").Op("=").Id("input").Index(jen.Id("absMatchEnd").Op(":")),
-				jen.Id("offset").Op("=").Id("absMatchEnd"),
-			),
+			)),
 			jen.Line(),
 
 			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("lastEnd").Op(":")).Op("...")),
@@ -1138,24 +905,17 @@ func (c *Compiler) generateCompiledReplaceFirstString() {
 		Params(jen.Id("input").String()).
 		Params(jen.String()).
 		Block(
-			jen.Var().Id("r").Id(resultStructName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(resultStructName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findStringInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
 				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
-			jen.Id("matchIdx").Op(":=").Qual("strings", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Id("input")),
-			),
-			jen.Line(),
-
 			jen.Var().Id("result").Qual("strings", "Builder"),
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("matchIdx"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Op(":").Id("start"))),
 			jen.Line(),
 
 			// Expand template
@@ -1174,7 +934,7 @@ func (c *Compiler) generateCompiledReplaceFirstString() {
 			),
 			jen.Line(),
 
-			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":"))),
+			jen.Id("result").Dot("WriteString").Call(jen.Id("input").Index(jen.Id("end").Op(":"))),
 			jen.Return(jen.Id("result").Dot("String").Call()),
 		)
 	c.file.Line()
@@ -1190,24 +950,17 @@ func (c *Compiler) generateCompiledReplaceFirstBytes() {
 		Params(jen.Id("input").Index().Byte()).
 		Params(jen.Index().Byte()).
 		Block(
-			jen.Var().Id("r").Id(resultStructName),
-			jen.List(jen.Id("match"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-				jen.Id("input"),
-				jen.Op("&").Id("r"),
+			jen.Var().Id("match").Id(resultStructName),
+			jen.List(jen.Id("start"), jen.Id("end"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findBytesInternal").Call(
+				jen.Id("input"), jen.Lit(0), jen.Op("&").Id("match"),
 			),
 			jen.If(jen.Op("!").Id("ok")).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
-			),
-			jen.Line(),
-
-			jen.Id("matchIdx").Op(":=").Qual("bytes", "Index").Call(jen.Id("input"), jen.Id("match").Dot("Match")),
-			jen.If(jen.Id("matchIdx").Op("<").Lit(0)).Block(
-				jen.Return(jen.Append(jen.Index().Byte().Values(), jen.Id("input").Op("..."))),
+				jen.Return(jen.Id("input")),
 			),
 			jen.Line(),
 
 			jen.Var().Id("result").Index().Byte(),
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("matchIdx")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Op(":").Id("start")).Op("...")),
 			jen.Line(),
 
 			// Expand template
@@ -1226,7 +979,7 @@ func (c *Compiler) generateCompiledReplaceFirstBytes() {
 			),
 			jen.Line(),
 
-			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("matchIdx").Op("+").Len(jen.Id("match").Dot("Match")).Op(":")).Op("...")),
+			jen.Id("result").Op("=").Append(jen.Id("result"), jen.Id("input").Index(jen.Id("end").Op(":")).Op("...")),
 			jen.Return(jen.Id("result")),
 		)
 	c.file.Line()

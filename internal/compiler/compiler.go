@@ -580,37 +580,7 @@ func (c *Compiler) generateTDFACaptureFunctions() error {
 		return fmt.Errorf("failed to generate TDFA find string function: %w", err)
 	}
 
-	// FindStringReuse passes r to internal function (allocates if r is nil)
-	c.method("FindStringReuse").
-		Params(jen.Id(codegen.InputName).String(), jen.Id("r").Op("*").Id(structName)).
-		Params(jen.Op("*").Id(structName), jen.Bool()).
-		Block(
-			jen.If(jen.Id("r").Op("==").Nil()).Block(
-				jen.Id("r").Op("=").New(jen.Id(structName)),
-			),
-			jen.List(jen.Id("_"), jen.Id("_"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findStringInternal").Call(jen.Id(codegen.InputName), jen.Lit(0), jen.Id("r")),
-			jen.If(jen.Op("!").Id("ok")).Block(
-				jen.Return(jen.Nil(), jen.False()),
-			),
-			jen.Return(jen.Id("r"), jen.True()),
-		)
-
-	// Generate internal FindString function (takes pointer, returns bool)
-	c.method("findStringInternal").
-		Params(jen.Id(codegen.InputName).String(), jen.Id("from").Int(), jen.Id("r").Op("*").Id(structName)).
-		Params(jen.Int(), jen.Int(), jen.Bool()).
-		Block(findStringCode...)
-
-	// Generate FindString that calls FindStringReuse with nil (allocates once)
-	c.method("FindString").
-		Params(jen.Id(codegen.InputName).String()).
-		Params(jen.Op("*").Id(structName), jen.Bool()).
-		Block(
-			jen.Return(jen.Id(c.config.Name).Values().Dot("FindStringReuse").Call(
-				jen.Id(codegen.InputName),
-				jen.Nil(),
-			)),
-		)
+	c.generateFindMethods(structName, false, findStringCode)
 
 	// Generate FindBytesReuse function using TDFA (zero-alloc when r is provided)
 	findBytesCode, err := tdfaGen.GenerateFindFunction(true)
@@ -618,36 +588,7 @@ func (c *Compiler) generateTDFACaptureFunctions() error {
 		return fmt.Errorf("failed to generate TDFA find bytes function: %w", err)
 	}
 
-	c.method("FindBytesReuse").
-		Params(jen.Id(codegen.InputName).Index().Byte(), jen.Id("r").Op("*").Id(bytesStructName)).
-		Params(jen.Op("*").Id(bytesStructName), jen.Bool()).
-		Block(
-			jen.If(jen.Id("r").Op("==").Nil()).Block(
-				jen.Id("r").Op("=").New(jen.Id(bytesStructName)),
-			),
-			jen.List(jen.Id("_"), jen.Id("_"), jen.Id("ok")).Op(":=").Id(c.config.Name).Values().Dot("findBytesInternal").Call(jen.Id(codegen.InputName), jen.Lit(0), jen.Id("r")),
-			jen.If(jen.Op("!").Id("ok")).Block(
-				jen.Return(jen.Nil(), jen.False()),
-			),
-			jen.Return(jen.Id("r"), jen.True()),
-		)
-
-	// Generate internal FindBytes function (takes pointer, returns bool)
-	c.method("findBytesInternal").
-		Params(jen.Id(codegen.InputName).Index().Byte(), jen.Id("from").Int(), jen.Id("r").Op("*").Id(bytesStructName)).
-		Params(jen.Int(), jen.Int(), jen.Bool()).
-		Block(findBytesCode...)
-
-	// Generate FindBytes that calls FindBytesReuse with nil (allocates once)
-	c.method("FindBytes").
-		Params(jen.Id(codegen.InputName).Index().Byte()).
-		Params(jen.Op("*").Id(bytesStructName), jen.Bool()).
-		Block(
-			jen.Return(jen.Id(c.config.Name).Values().Dot("FindBytesReuse").Call(
-				jen.Id(codegen.InputName),
-				jen.Nil(),
-			)),
-		)
+	c.generateFindMethods(bytesStructName, true, findBytesCode)
 
 	// Generate FindAllString / FindAllBytes using TDFA (stdlib allMatches loop)
 	c.generateFindAllTDFA(false)

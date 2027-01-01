@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/KromDaniel/regengo"
@@ -1012,5 +1013,93 @@ replace github.com/KromDaniel/regengo => ` + projectRoot + `
 		if !containsLine(outputStr, exp.want) {
 			t.Errorf("expected output to contain %q, got:\n%s", exp.want, outputStr)
 		}
+	}
+}
+
+// TestReplacePositions exercises generated code, including templates compiled
+// at run time. A textual search for the match is ambiguous for assertions,
+// repeated substrings and every zero-width match.
+func TestReplacePositions(t *testing.T) {
+	dir := t.TempDir()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module replaceparity\n\ngo 1.27.0\n\n"+
+		"require github.com/KromDaniel/regengo v0.0.0\n"+
+		"replace github.com/KromDaniel/regengo => "+strconv.Quote(root)+"\n")
+
+	for _, tc := range []struct {
+		name, pattern string
+		tdfa          bool
+	}{
+		{"star", "(a*)", false},
+		{"anchored", "^(a*)", false},
+		{"boundary", `(\ba)`, false},
+		{"end", "(a*)$", false},
+		{"line", "(?m)^(a*)", false},
+		{"tdfa", "(a*)", true},
+	} {
+		pkg := filepath.Join(dir, tc.name)
+		if err := os.Mkdir(pkg, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := regengo.Compile(regengo.Options{
+			Pattern: tc.pattern, Name: "Pattern", Package: "parity",
+			OutputFile: filepath.Join(pkg, "pattern.go"), ForceTDFA: tc.tdfa,
+			Replacers: []string{"[$1]"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		src := `package parity
+
+import (
+	"regexp"
+	"testing"
+)
+
+func TestReplace(t *testing.T) {
+	re := regexp.MustCompile(` + strconv.Quote(tc.pattern) + `)
+	const template = "[$1]"
+	tmpl, err := CompiledPattern.CompileReplaceTemplate(template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"aa", "", "aaé", "é界", "ba a", "b aa b", "b\naa\nb", "\xffa"} {
+		want := re.ReplaceAllString(input, template)
+		check := func(method, got string) {
+			t.Helper()
+			if got != want {
+				t.Fatalf("%s(%q) = %q, want %q", method, input, got, want)
+			}
+		}
+		b := []byte(input)
+		check("runtime string", CompiledPattern.ReplaceAllString(input, template))
+		check("runtime bytes", string(CompiledPattern.ReplaceAllBytes(b, template)))
+		check("precompiled string", CompiledPattern.ReplaceAllString0(input))
+		check("precompiled bytes", string(CompiledPattern.ReplaceAllBytes0(b)))
+		check("compiled string", tmpl.ReplaceAllString(input))
+		check("compiled bytes", string(tmpl.ReplaceAllBytes(b)))
+
+		want = input
+		if m := re.FindStringSubmatchIndex(input); m != nil {
+			want = input[:m[0]] + string(re.ExpandString(nil, template, input, m)) + input[m[1]:]
+		}
+		check("first string", CompiledPattern.ReplaceFirstString(input, template))
+		check("first bytes", string(CompiledPattern.ReplaceFirstBytes(b, template)))
+		check("first precompiled string", CompiledPattern.ReplaceFirstString0(input))
+		check("first precompiled bytes", string(CompiledPattern.ReplaceFirstBytes0(b)))
+		check("first compiled string", tmpl.ReplaceFirstString(input))
+		check("first compiled bytes", string(tmpl.ReplaceFirstBytes(b)))
+	}
+}
+`
+		writeFile(t, filepath.Join(pkg, "replace_test.go"), src)
+	}
+	cmd := exec.Command("go", "test", "-timeout=10s", "./...")
+	cmd.Dir = dir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generated replace methods: %v\n%s", err, output)
 	}
 }
